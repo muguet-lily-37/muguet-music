@@ -133,7 +133,11 @@
       const {error:upsertError}=await c.from('music_releases').upsert(payload,{onConflict:'user_id,client_id'});
       if(upsertError) throw upsertError;
     }
-    if(changed || local.length) localStorage.setItem('muguetReleases',JSON.stringify(local));
+    if(changed || local.length) {
+      const previousSuppress=suppressWatch; suppressWatch=true;
+      try { localStorage.setItem('muguetReleases',JSON.stringify(local)); }
+      finally { suppressWatch=previousSuppress; }
+    }
     return changed;
   }
   async function syncAll(){
