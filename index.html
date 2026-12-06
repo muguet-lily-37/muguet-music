@@ -237,8 +237,8 @@ button,input{font:inherit}button{border:0;background:none;color:inherit;cursor:p
   </div>
   <div class="settings-section">
    <h3>ライブラリ・データ</h3>
-   <div class="settings-row"><div><strong>ライブラリをバックアップ</strong><small>曲情報・お気に入り・プレイリストなどをファイルに保存します。</small></div><button class="silver-action" id="settingsBackup">保存</button></div>
-   <div class="settings-row"><div><strong>ライブラリを復元</strong><small>別の端末へ引き継ぐときに使えます。</small></div><button class="silver-action" id="settingsRestore">読み込む</button></div>
+   <div class="settings-row"><div><strong>ライブラリをバックアップ</strong><small>曲情報・お気に入り・登録済み音源・アートワークをまとめて保存します。</small></div><button class="silver-action" id="settingsBackup">保存</button></div>
+   <div class="settings-row"><div><strong>ライブラリを復元</strong><small>バックアップファイルを別の端末で読み込むと音源も引き継げます。</small></div><button class="silver-action" id="settingsRestore">読み込む</button></div>
    <div class="settings-row"><div><strong>端末</strong><small id="settingsDeviceLabel"></small></div><span class="eyebrow">DEVICE</span></div>
   </div>
   <div class="settings-section">
@@ -388,6 +388,7 @@ library.forEach(t=>{
   }catch(e){}
 })();
 
+let studyPlaylistActive=false, studyPlaylistIds=[], studyPlaylistPos=0;
 let currentTab="listen", currentIndex=0, currentList=[], currentTrack=null, playing=false, shuffle=false, repeat=false;
 const audio=document.getElementById("audio"), view=document.getElementById("view");
 const tabs=[["listen","今すぐ聴く","home"],["new","新着","new"],["albums","アルバム","bell"],["artists","アーティスト","user"],["fav","よく聴く","heart"]];
@@ -524,10 +525,21 @@ normalizeOfficialArtistNames();
     if(libraryChanged)save();
   }catch(e){}
 })();
-
-function exportMuguetLibrary(){
-  const payload={version:1,app:"Muguet Music",deviceProfile,library, releases:(()=>{try{return JSON.parse(localStorage.getItem("muguetReleases")||"[]")}catch(e){return []}})(),favorites:localStorage.getItem("muguetFavorites")||"[]",exportedAt:new Date().toISOString()};
-  const blob=new Blob([JSON.stringify(payload,null,2)],{type:"application/json"});
+async function exportMuguetLibrary(){
+  const releases=(()=>{try{return JSON.parse(localStorage.getItem("muguetReleases")||"[]")}catch(e){return []}})();
+  const audioKeys=[...new Set(library.map(t=>t.audioKey).filter(Boolean))], artworkKeys=[...new Set([...library.map(t=>t.artworkKey),...releases.map(r=>r.artworkKey)].filter(Boolean))];
+  const toBase64=async blob=>{const bytes=new Uint8Array(await blob.arrayBuffer());let binary="";for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));return {type:blob.type||"application/octet-stream",data:btoa(binary)}};
+  const audio={},artwork={};
+async function importMuguetLibrary(file){
+  const r=new FileReader();r.onload=async()=>{try{const d=JSON.parse(r.result);if(d.app!=="Muguet Music")throw new Error();if(Array.isArray(d.library)){library=d.library;save()}if(Array.isArray(d.releases))localStorage.setItem("muguetReleases",JSON.stringify(d.releases));if(d.favorites)localStorage.setItem("muguetFavorites",d.favorites);
+    const fromBase64=x=>{const raw=atob(x.data),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);return new Blob([bytes],{type:x.type||"application/octet-stream"})};
+    for(const [k,v] of Object.entries(d.audio||{}))await saveAudioBlob(k,fromBase64(v));
+    for(const [k,v] of Object.entries(d.artwork||{}))await rmPut(k,fromBase64(v));
+    renderAll();alert(`Muguet Musicを復元しました。音源 ${Object.keys(d.audio||{}).length}件も取り込みました。`)
+  }catch(e){console.error(e);alert("バックアップファイルを読み込めませんでした。")}};r.readAsText(file);
+  const payload={version:2,app:"Muguet Music",deviceProfile,library,releases,audio,artwork,favorites:localStorage.getItem("muguetFavorites")||"[]",exportedAt:new Date().toISOString()};
+  const blob=new Blob([JSON.stringify(payload)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="muguet-music-full-backup.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+  alert(`バックアップを作成しました。曲情報 ${library.length}件・音源 ${Object.keys(audio).length}件・アートワーク ${Object.keys(artwork).length}件を保存しました。別の端末でこのファイルを読み込んでください。`);
   const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="muguet-music-library-backup.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
 function importMuguetLibrary(file){
@@ -546,15 +558,16 @@ function normalizeOfficialArtistNames(){
   // The old version grouped MISAMO and TWICE together.
   // Move each title to the official artist name.
   const misamoTitles=new Set([
-    "Confetti","Identity","RUNWAY","Wah Wah Wah","Baby, I'm good",
-    "Daydream","Do not touch","Marshmallow","Funny Valentine",
-    "Bouquet","Message","NEW LOOK"
-  ]);
-  const twiceTitles=new Set(["TT -Japanese ver.-"]);
-  let changed=false;
-  for(const t of library){
-    const a=String(t.artist||"").trim();
-    if(map[a] && t.artist!==map[a]){
+    const title=String(t.title||"").trim();
+    // Repair older entries that were saved without an artist as well as
+    // entries from the former combined MISAMO & TWICE artist group.
+    const artistNeedsRepair=!a || a==="未設定" || a==="MISAMO & TWICE";
+    if(artistNeedsRepair && misamoTitles.has(title) && t.artist!=="MISAMO"){
+      t.artist="MISAMO";
+      changed=true;
+    }else if(artistNeedsRepair && twiceTitles.has(title) && t.artist!=="TWICE"){
+      t.artist="TWICE";
+      changed=true;
       t.artist=map[a];
       changed=true;
     }
@@ -704,8 +717,8 @@ async function refreshReleaseArtwork(){
   document.querySelectorAll("[data-release-art]").forEach(async el=>{
     const key=el.dataset.releaseArt;if(!key)return;
     try{const blob=await rmGet(key);if(blob){const u=URL.createObjectURL(blob);el.innerHTML=`<img src="${u}" alt="アートワーク">`}}catch(e){}
-  });
-}
+view.innerHTML=`<div class="hero"><div><div class="eyebrow">${eyebrowLabel}</div><h2>${title}</h2><p>${sub} · ${library.length}曲</p></div><input class="search" id="search" placeholder="曲名・アーティストを検索"></div>${currentTab==="fav"?`<div class="study-playlist-bar" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 18px;padding:14px;border:1px solid var(--line,#d1e7dd);border-radius:16px"><button id="studyStart" class="primary-btn" type="button">▶ 勉強用にシャッフル再生</button><button id="studyStop" class="icon-btn" type="button">■ 停止</button><span style="font-size:13px;color:var(--muted)">${list.length}曲を順番に聴き、最後まで再生したら新しい順番で繰り返します</span></div>`:""}${body}`;
+bindView();if(currentTab==="fav"){const start=document.getElementById("studyStart"),stop=document.getElementById("studyStop");if(start)start.onclick=startStudyPlaylist;if(stop)stop.onclick=()=>{studyPlaylistActive=false;studyPlaylistIds=[];playing=false;audio.pause();pauseYouTube();syncControls();const m=document.getElementById("miniStatus");if(m)m.textContent="勉強用プレイリストを停止しました"}}if(currentTab==="albums")bindReleaseLibrary();if(currentTab==="listen")document.getElementById("search").focus()}
 function bindReleaseLibrary(){
   refreshReleaseArtwork();
   document.querySelectorAll("[data-edit-art]").forEach(btn=>btn.onclick=()=>openArtworkEditor(btn.dataset.editArt));
@@ -743,13 +756,19 @@ const DB_NAME="muguetMusicDB", DB_VERSION=1, AUDIO_STORE="audio";
 function openAudioDB(){
   return new Promise((resolve,reject)=>{
     const req=indexedDB.open(DB_NAME,DB_VERSION);
-    req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(AUDIO_STORE))req.result.createObjectStore(AUDIO_STORE)};
-    req.onsuccess=()=>resolve(req.result); req.onerror=()=>reject(req.error);
+  const targetTrack=currentTrack;
+  if(!targetTrack)return;
+  const key=mm39AudioKey(targetTrack);
   });
-}
-async function saveAudioBlob(key,blob){
-  const db=await openAudioDB();
-  return new Promise((resolve,reject)=>{const tx=db.transaction(AUDIO_STORE,"readwrite");tx.objectStore(AUDIO_STORE).put(blob,key);tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error)});
+  // Audio registration belongs to the track selected when the user chose the file,
+  // even if another song is opened while IndexedDB is saving.
+  targetTrack.audioKey=key;
+  targetTrack.audioName=file.name;
+  targetTrack.audioUpdatedAt=new Date().toISOString();
+  if(currentTrack===targetTrack) await loadCurrentAudio(targetTrack);
+  targetTrack.audioSizeBytes=file.size||0;
+  targetTrack.audioMimeType=file.type||"application/octet-stream";
+  targetTrack.sourceType="local";
 }
 async function getAudioBlob(key){
   const db=await openAudioDB();
@@ -1046,23 +1065,55 @@ function stopYouTubeTicker(){
 
 async function mm39MigrateLegacyAudio(){
   try{
-    mm39EnsureIds();
-    let changed=false;
-    for(const t of library){
-      if(!t.audioKey) continue;
-      const oldKey=t.audioKey;
+async function loadCurrentAudio(track=currentTrack){
+  if(!track || currentTrack!==track)return false;
+  if(isYouTubeTrack(track))return false;
+  if(track.audioKey && !track.cloudAudioPreferred){
+    const blob=await getAudioBlob(track.audioKey);
+    // Do not let a late IndexedDB response from the previous song replace the
+    // source belonging to the song currently selected.
+    if(currentTrack!==track)return false;
       const stable=mm39AudioKey(t);
       if(oldKey===stable) continue;
       const blob=await getAudioBlob(oldKey);
       if(blob){
         await saveAudioBlob(stable,blob);
-        t.audioKey=stable;
+  if(currentTrack!==track)return false;
+  if(track.cloudAudioPreferred && track.cloudAudioCacheKey){
+    try{const cachedCloud=await getAudioBlob(track.cloudAudioCacheKey);if(cachedCloud && currentTrack===track){if(window.__muguetAudioUrl)URL.revokeObjectURL(window.__muguetAudioUrl);window.__muguetAudioUrl=URL.createObjectURL(cachedCloud);audio.src=window.__muguetAudioUrl;audio.load();return true;}}catch(e){}
+  }
+  if(track.cloudAudioPath && window.MuguetCloud && typeof window.MuguetCloud.downloadTrackAudio === "function"){
+    try{
+      const cloudBlob=await window.MuguetCloud.downloadTrackAudio(track);
+      if(currentTrack!==track)return false;
+      if(cloudBlob){
+        const key="cloud-audio-"+String(track.trackId||"track");
+        if(typeof saveAudioBlob === "function") await saveAudioBlob(key,cloudBlob);
+        track.cloudAudioCacheKey=key;
+  const selectedTrack=library[i];
+  if(!selectedTrack)return;
+  // Stop and detach the previous source immediately, before any async loading.
+  clearLocalAudio();
+  pauseYouTube();
+  currentTrack=selectedTrack;currentIndex=i;currentList=library;
+        if(window.__muguetAudioUrl)URL.revokeObjectURL(window.__muguetAudioUrl);
+        window.__muguetAudioUrl=URL.createObjectURL(cloudBlob);
+        audio.src=window.__muguetAudioUrl;audio.load();
+        return true;
+      }
+    }catch(e){console.warn("クラウド音源を取得できませんでした",e);}
+  }
+  if(track.cloudAudioPreferred && track.audioKey){
+    try{const localFallback=await getAudioBlob(track.audioKey);if(currentTrack!==track)return false;if(localFallback){if(window.__muguetAudioUrl)URL.revokeObjectURL(window.__muguetAudioUrl);window.__muguetAudioUrl=URL.createObjectURL(localFallback);audio.src=window.__muguetAudioUrl;audio.load();return true;}}catch(e){}
+  }
+  if(track.audioUrl){audio.src=track.audioUrl;audio.load();return true}
         changed=true;
       }
     }
     if(changed)save();
   }catch(e){}
-}
+    const hasAudio=await loadCurrentAudio(selectedTrack);
+    if(currentTrack!==selectedTrack)return;
 
 mm39MigrateLegacyAudio();
 async function loadCurrentAudio(){
@@ -1073,6 +1124,10 @@ async function loadCurrentAudio(){
     if(blob){
       if(window.__muguetAudioUrl)URL.revokeObjectURL(window.__muguetAudioUrl);
       window.__muguetAudioUrl=URL.createObjectURL(blob);
+function shuffleStudyIds(){for(let i=studyPlaylistIds.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[studyPlaylistIds[i],studyPlaylistIds[j]]=[studyPlaylistIds[j],studyPlaylistIds[i]]}}
+function startStudyPlaylist(){const ids=library.map((t,i)=>t.favorite?i:-1).filter(i=>i>=0);if(!ids.length){alert("お気に入りの曲を先に登録してください。");return}studyPlaylistActive=true;studyPlaylistIds=ids.slice();shuffleStudyIds();studyPlaylistPos=0;selectPlay(studyPlaylistIds[studyPlaylistPos]);const status=document.getElementById("miniStatus");if(status)status.textContent="勉強用プレイリスト再生中 · お気に入りのみ"}
+function advanceStudyPlaylist(){if(!studyPlaylistActive)return;const fresh=library.map((t,i)=>t.favorite?i:-1).filter(i=>i>=0);if(!fresh.length){studyPlaylistActive=false;return}studyPlaylistIds=studyPlaylistIds.filter(i=>library[i]?.favorite);if(!studyPlaylistIds.length||studyPlaylistPos>=studyPlaylistIds.length-1){const previous=studyPlaylistIds[studyPlaylistPos];studyPlaylistIds=fresh.slice();shuffleStudyIds();if(studyPlaylistIds.length>1&&studyPlaylistIds[0]===previous){[studyPlaylistIds[0],studyPlaylistIds[1]]=[studyPlaylistIds[1],studyPlaylistIds[0]]}studyPlaylistPos=0}else studyPlaylistPos++;const nextIndex=studyPlaylistIds[studyPlaylistPos];if(Number.isInteger(nextIndex))selectPlay(nextIndex)}
+audio.addEventListener("ended",()=>{if(studyPlaylistActive)advanceStudyPlaylist()});
       audio.src=window.__muguetAudioUrl;
       audio.load();
       return true;
@@ -1098,7 +1153,7 @@ async function selectPlay(i){
   document.getElementById("lyricTitle").textContent=currentTrack.title;
   document.getElementById("miniCover").innerHTML=cover(currentTrack);
   document.getElementById("art").innerHTML=cover(currentTrack);
-  updateSourceInputs();
+function next(dir=1){if(!currentTrack)return;if(studyPlaylistActive){if(dir>0)advanceStudyPlaylist();else{studyPlaylistPos=Math.max(0,studyPlaylistPos-1);const pi=studyPlaylistIds[studyPlaylistPos];if(Number.isInteger(pi))selectPlay(pi)}return}let ni;if(shuffle)ni=Math.floor(Math.random()*library.length);else ni=(currentIndex+dir+library.length)%library.length;selectPlay(ni)}
   if(currentTrack.artworkKey){rmGet(currentTrack.artworkKey).then(b=>{if(b){const u=URL.createObjectURL(b);document.getElementById("miniCover").innerHTML='<img src="'+u+'" style="width:100%;height:100%;object-fit:cover">';document.getElementById("art").innerHTML='<img src="'+u+'" style="width:100%;height:100%;object-fit:cover;border-radius:18px">'}}).catch(()=>{})}
   loadLyricsForCurrent();
   openPlayer();
@@ -1443,7 +1498,9 @@ document.getElementById("prev").innerHTML=icons.prev;document.getElementById("ne
   }
   document.addEventListener("keydown", e=>{
     if(e.key==="Escape" && modal.classList.contains("open")) closeSettingsPanel(e);
-  });
+</script>\n<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="./cloud-sync.js"></script>
+</body></html>
 })();
 </script><script>
 (function(){
