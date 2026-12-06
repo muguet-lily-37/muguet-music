@@ -41,6 +41,10 @@
     t.title = safeText(row.title);
     t.artist = safeText(row.artist);
     t.album = safeText(row.album);
+    t.releaseId = row.release_id || t.releaseId || '';
+    t.releaseTitle = row.release_title || t.releaseTitle || '';
+    t.releaseType = row.release_type || t.releaseType || '';
+    t.releaseDate = row.release_date || t.releaseDate || '';
     t.sourceType = row.source_type || (row.youtube_url ? 'youtube' : (row.audio_path ? 'local' : ''));
     t.youtubeUrl = row.youtube_url || '';
     const yt = safeText(row.youtube_url).match(/(?:v=|youtu\.be\/|embed\/)([\w-]{11})/);
@@ -63,6 +67,8 @@
     return {
       user_id: userId, client_id: id,
       title: safeText(t.title || '（タイトル未設定）'), artist: safeText(t.artist), album: safeText(t.album),
+      release_id: safeText(t.releaseId) || null, release_title: safeText(t.releaseTitle) || null,
+      release_type: safeText(t.releaseType) || null, release_date: t.releaseDate || null,
       source_type: t.sourceType || (t.youtubeId ? 'youtube' : (t.audioKey || t.audioUrl ? 'upload' : 'link')),
       youtube_url: t.youtubeUrl || (t.youtubeId ? `https://www.youtube.com/watch?v=${t.youtubeId}` : null),
       audio_path: t.cloudAudioPath || null, artwork_path: t.cloudArtworkPath || null,
@@ -93,6 +99,43 @@
     t.audioMimeType = blob.type || 'application/octet-stream';
     return path;
   }
+  function localReleases(){
+    try { const value=JSON.parse(localStorage.getItem('muguetReleases') || '[]'); return Array.isArray(value) ? value : []; }
+    catch (_) { return []; }
+  }
+  async function syncReleases(c){
+    const local=localReleases();
+    const { data, error }=await c.from('music_releases').select('*').eq('user_id',currentUser.id);
+    if(error) throw error;
+    let changed=false;
+    const remote=data || [];
+    for(const row of remote){
+      if(!row.client_id) continue;
+      let item=local.find(x=>safeText(x.id)===safeText(row.client_id));
+      if(!item){
+        item={id:row.client_id,type:row.type||'album',title:row.title||'',artist:row.artist||'',date:row.release_date||'',artworkKey:null,updatedAt:row.updated_at||''};
+        local.push(item); changed=true; continue;
+      }
+      if(when(row.updated_at)>when(item.updatedAt)){
+        item.type=row.type||item.type; item.title=row.title||item.title; item.artist=row.artist||item.artist;
+        item.date=row.release_date||item.date; item.cloudArtworkPath=row.artwork_path||item.cloudArtworkPath||'';
+        item.updatedAt=row.updated_at; changed=true;
+      }
+    }
+    const now=new Date().toISOString();
+    const payload=local.filter(x=>x && x.id).map(x=>{
+      if(!x.updatedAt) x.updatedAt=now;
+      return {user_id:currentUser.id,client_id:safeText(x.id),type:safeText(x.type||'album'),
+        title:safeText(x.title),artist:safeText(x.artist),release_date:x.date||null,
+        artwork_path:x.cloudArtworkPath||null,updated_at:x.updatedAt};
+    });
+    if(payload.length){
+      const {error:upsertError}=await c.from('music_releases').upsert(payload,{onConflict:'user_id,client_id'});
+      if(upsertError) throw upsertError;
+    }
+    if(changed || local.length) localStorage.setItem('muguetReleases',JSON.stringify(local));
+    return changed;
+  }
   async function syncAll(){
     if (busy) return;
     const c = ensureClient();
@@ -103,7 +146,8 @@
     busy = true;
     const list = tracks();
     try {
-      setStatus('クラウドの曲情報を確認しています…');
+      setStatus('クラウドのアルバム・シングル情報を確認しています…');
+      const releasesChanged=await syncReleases(c);
       const { data: rows, error } = await c.from(CFG.table).select('*').eq('user_id', currentUser.id);
       if (error) throw error;
       const remote = rows || [], remoteById = new Map(remote.map(r => [r.client_id, r]));
@@ -143,7 +187,7 @@
       setStatus(`${name || 'ログイン中'}：同期完了（曲 ${list.length} 件、新規取得 ${added} 件、音源アップロード ${uploaded} 件${skipped ? `、未完了 ${skipped} 件` : ''}）`, skipped ? 'warn' : 'ok');
       setProgress('同期が完了しました。', 100);
       setTimeout(() => setProgress('', null), 4500);
-      if (typeof renderAll === 'function' && (added || merged)) renderAll();
+      if (typeof renderAll === 'function' && (added || merged || releasesChanged)) renderAll();
     } finally { busy = false; }
   }
   async function downloadTrackAudio(track){
@@ -240,7 +284,10 @@
   function watchLocalChanges(){
     const original = Storage.prototype.setItem;
     Storage.prototype.setItem = function(key, value){
-      if (this === localStorage && !suppressWatch && (key === 'muguetLibrary' || key === 'muguetFavorites')) {
+      if (this === localStorage && !suppressWatch && (key === 'muguetLibrary' || key === 'muguetFavorites' || key === 'muguetReleases')) {
+        if (key === 'muguetReleases') {
+          try { const next=JSON.parse(value); if(Array.isArray(next)){ const now=new Date().toISOString(); next.forEach(x=>{if(x && x.id)x.updatedAt=now;}); value=JSON.stringify(next); } } catch (_) {}
+        }
         if (key === 'muguetLibrary') {
           try {
             const next=JSON.parse(value), old=JSON.parse(localStorage.getItem(key)||'[]'), oldMap=new Map(old.map(t=>[safeText(t.trackId),t]));
