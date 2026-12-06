@@ -1,3 +1,77 @@
+-- Muguet Music cloud sync migration. Safe to run more than once.
+-- Keeps the bucket private and scopes every row/object to the signed-in user.
+
+alter table public.music_tracks
+  add column if not exists client_id text,
+  add column if not exists audio_updated_at timestamptz,
+  add column if not exists audio_size_bytes bigint,
+  add column if not exists audio_mime_type text;
+
+create unique index if not exists music_tracks_user_client_id_uidx
+  on public.music_tracks (user_id, client_id);
+
+create index if not exists music_tracks_user_updated_idx
+  on public.music_tracks (user_id, updated_at desc);
+
+grant select, insert, update, delete on table public.music_tracks to authenticated;
+alter table public.music_tracks enable row level security;
+
+drop policy if exists "Users can read their own tracks" on public.music_tracks;
+drop policy if exists "Users can insert their own tracks" on public.music_tracks;
+drop policy if exists "Users can update their own tracks" on public.music_tracks;
+drop policy if exists "Users can delete their own tracks" on public.music_tracks;
+drop policy if exists "Muguet users read own tracks" on public.music_tracks;
+drop policy if exists "Muguet users insert own tracks" on public.music_tracks;
+drop policy if exists "Muguet users update own tracks" on public.music_tracks;
+drop policy if exists "Muguet users delete own tracks" on public.music_tracks;
+
+create policy "Muguet users read own tracks"
+  on public.music_tracks for select to authenticated
+  using (auth.uid() = user_id);
+create policy "Muguet users insert own tracks"
+  on public.music_tracks for insert to authenticated
+  with check (auth.uid() = user_id);
+create policy "Muguet users update own tracks"
+  on public.music_tracks for update to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+create policy "Muguet users delete own tracks"
+  on public.music_tracks for delete to authenticated
+  using (auth.uid() = user_id);
+
+-- Private audio bucket. 50 MiB per object; oversized tracks remain local and are reported.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'muguet-audio', 'muguet-audio', false, 52428800,
+  array['audio/mpeg','audio/mp4','audio/aac','audio/flac','audio/ogg','audio/wav','audio/x-wav','audio/webm','audio/mp4a-latm','application/octet-stream']
+)
+on conflict (id) do update set
+  public = false,
+  file_size_limit = excluded.file_size_limit,
+  allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Users can read their own audio" on storage.objects;
+drop policy if exists "Users can upload their own audio" on storage.objects;
+drop policy if exists "Users can update their own audio" on storage.objects;
+drop policy if exists "Users can delete their own audio" on storage.objects;
+drop policy if exists "Muguet users read own audio" on storage.objects;
+drop policy if exists "Muguet users upload own audio" on storage.objects;
+drop policy if exists "Muguet users update own audio" on storage.objects;
+drop policy if exists "Muguet users delete own audio" on storage.objects;
+
+create policy "Muguet users read own audio"
+  on storage.objects for select to authenticated
+  using (bucket_id = 'muguet-audio' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "Muguet users upload own audio"
+  on storage.objects for insert to authenticated
+  with check (bucket_id = 'muguet-audio' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "Muguet users update own audio"
+  on storage.objects for update to authenticated
+  using (bucket_id = 'muguet-audio' and (storage.foldername(name))[1] = auth.uid()::text)
+  with check (bucket_id = 'muguet-audio' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "Muguet users delete own audio"
+  on storage.objects for delete to authenticated
+  using (bucket_id = 'muguet-audio' and (storage.foldername(name))[1] = auth.uid()::text);
 
 -- Album/single metadata is synced separately from track rows.
 alter table public.music_tracks
